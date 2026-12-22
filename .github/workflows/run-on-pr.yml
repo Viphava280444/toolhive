@@ -1,80 +1,245 @@
-# These set of workflows run on every push to the main branch
-name: PR Checks
+# Runs the checks of this repository on standard runners, for one branch of a
+# fork. It takes the path of a workflow that exists on the default branch,
+# because GitHub starts only such a workflow by hand. Not for upstream.
+name: Verify
 
 on:
   workflow_dispatch:
-  pull_request:
-
-# Cancel superseded PR runs; keep other events independent.
-concurrency:
-  group: run-on-pr-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    inputs:
+      full:
+        description: Also run the slow jobs
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  spellcheck:
-    name: Spellcheck
-    uses: $/.github/workflows/spellcheck.yml
-  license-headers:
-    name: License Headers
-    uses: $/.github/workflows/license-headers.yml
-  linting:
-    name: Linting
-    uses: $/.github/workflows/lint.yml
-  # Security Scan is not called from here: security-scan.yml has its own
-  # `pull_request` trigger, so calling it as well ran every scan twice per PR.
-  tests:
-    name: Tests
-    uses: $/.github/workflows/test.yml
-    # Named rather than inherited: this job runs the Go test suite, and so
-    # executes repository code and its dependency tree. It has no business
-    # holding the release signing keys.
-    secrets:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: lint, go: mod}
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with: {version: v2.15.0, args: --timeout=20m}
+      - name: go vet
+        run: go vet ./...
+      - name: License headers
+        run: task license-check
+
+  generated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: generated}
+      - name: Generate mocks, deepcopy, CRDs and the CRD reference
+        run: |
+          task gen
+          task operator-generate
+          task operator-manifests
+          task crdref-gen
+      - name: Fail on drift
+        run: |
+          git diff > drift.patch
+          git diff --stat
+          [ ! -s drift.patch ] || { echo "::error::generated files are not current: $(git diff --name-only | tr '\n' ' ')"; exit 1; }
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: drift, path: drift.patch, retention-days: 7}
+
   docs:
-    name: Docs
-    uses: $/.github/workflows/verify-docgen.yml
-  sdk-go:
-    name: Go SDK
-    uses: $/.github/workflows/sdk-go.yml
-  codegen:
-    name: Codegen
-    uses: $/.github/workflows/verify-gen.yml
-  # Tier 2: Expensive integration tests - only run after all fast checks pass
-  helm-charts:
-    name: Helm Charts
-    uses: $/.github/workflows/helm-charts-test.yml
-  e2e-tests:
-    name: E2E Tests
-    needs: [linting, tests, docs, codegen]
-    uses: $/.github/workflows/e2e-tests.yml
-  operator-ci:
-    name: Operator CI
-    needs: [linting, tests, docs, codegen]
-    permissions:
-      contents: read
-    uses: $/.github/workflows/operator-ci.yml
-  skills-build:
-    name: Build Skills
-    needs: [linting, tests, codegen]
-    # Build-only, and deliberately calls a workflow that publishes nothing:
-    # this executes code from the pull request, so it must not hold the
-    # packages:write or id-token:write that skills-publish.yml uses to sign
-    # and push a release.
-    permissions:
-      contents: read
-    uses: $/.github/workflows/skills-build.yml
-  # Deliberately no skills-keyless-signing-e2e job here. It needs
-  # id-token: write to mint an ambient OIDC token, and it builds and runs
-  # repository code to use it — which on a pull request is code from the
-  # pull request. Even though the certificate it produces cannot impersonate
-  # the release signer (a different workflow path means a different SAN, and
-  # lock provenance pins that path), the job's environment carries
-  # ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN, from which that code could mint a
-  # token for *any* audience and exfiltrate it. Any external trust policy
-  # matching this repository without pinning the ref would accept it. The
-  # job runs post-merge from run-on-main.yml instead, where the code is
-  # trusted; it was already non-blocking, so it never gated a merge anyway.
-  # To exercise it on a branch, dispatch the "Main build" workflow there.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: docs, go: mod}
+      - run: task docs-verify
+
+  unit:
+    name: unit (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: mcp, packages: ./pkg/mcp/... ./pkg/runner/... ./pkg/transport/...}
+          - {name: vmcp, packages: ./pkg/vmcp/... ./cmd/vmcp/...}
+          - {name: operator, packages: ./cmd/thv-operator/api/... ./cmd/thv-operator/pkg/... ./cmd/thv-operator/controllers/...}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false, fetch-depth: 0, filter: 'blob:none'}
+      - uses: ./.github/actions/verify-setup
+        with: {job: 'unit-${{ matrix.name }}'}
+      - name: Test with the race detector
+        run: ./verify/gotest.sh -race -count=1 -timeout 40m -coverprofile=cover.out ${{ matrix.packages }}
+      - name: Changed lines that no test runs
+        if: always()
+        run: python3 verify/diffcover.py cover.out | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: 'unit-${{ matrix.name }}', path: test.log, retention-days: 7}
+
+  operator-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: operator-integration}
+      - name: Test the CRD rules on a real API server
+        run: |
+          go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.0.0-20260125163108-a19ec76a3c5d
+          go install github.com/onsi/ginkgo/v2/ginkgo
+          export KUBEBUILDER_ASSETS="$(~/go/bin/setup-envtest use 1.31.0 -p path)"
+          set -o pipefail
+          ~/go/bin/ginkgo --succinct -p ./cmd/thv-operator/test-integration/virtualmcp 2>&1 | tee test.log | tail -150
+      - if: failure()
+        run: grep -aE '\[FAIL\]|Expected|panic' test.log | sort -u | head -20 | sed 's/^/::error::/'
+
+  crd-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: crd-compat}
+      - name: Run the upstream check with the newest release as baseline
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          tag="$(gh release view --repo stacklok/toolhive --json tagName --jq .tagName)"
+          git fetch --depth=1 https://github.com/stacklok/toolhive "refs/tags/$tag:refs/tags/$tag"
+          go install github.com/openshift/crd-schema-checker/cmd/crd-schema-checker@3fee146022bfe6f4adf84998de35d7267b864bef
+          yq '.jobs."crd-schema-check".steps[] | select(.id == "checker") | .run' .github/workflows/api-compat.yml > /tmp/check.sh
+          test -s /tmp/check.sh
+          BASELINE_TAG="$tag" bash /tmp/check.sh
+
+  build:
+    if: inputs.full
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: build}
+      - run: go build -o bin/thv ./cmd/thv && go build -o bin/vmcp ./cmd/vmcp
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: binaries, path: bin/, retention-days: 3}
+
+  repeat:
+    if: inputs.full
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: repeat}
+      - name: Run the instructions tests 60 times
+        run: ./verify/gotest.sh -race -count=20 -cpu 1,2,4 -timeout 40m -run nstructions ./pkg/mcp/... ./pkg/vmcp/...
+
+  mutants:
+    if: inputs.full
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: mutants}
+      - name: Break each behaviour, a test must fail
+        run: ./verify/mutants.sh
+
+  all-tests:
+    if: inputs.full
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: all-tests}
+      - name: Every unit test of the repository
+        run: ./verify/gotest.sh -count=1 -timeout 60m $(go list ./... | grep -vE '/test/e2e|/test-integration|/test/integration')
+
+  e2e:
+    if: inputs.full
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: e2e}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: binaries, path: bin/}
+      - name: Install Ginkgo and pull the images
+        run: |
+          chmod +x bin/*
+          go install github.com/onsi/ginkgo/v2/ginkgo
+          docker pull -q ghcr.io/stacklok/toolhive/egress-proxy:latest
+          docker pull -q ghcr.io/stackloklabs/yardstick/yardstick-server:1.2.0
+          for s in fetch osv; do docker pull -q "$(./bin/thv registry info "$s" --format json | jq -er .image)"; done
+      - name: Upstream end-to-end tests with the vmcp label
+        env:
+          THV_BINARY: ${{ github.workspace }}/bin/thv
+          TOOLHIVE_EGRESS_IMAGE: ghcr.io/stacklok/toolhive/egress-proxy:latest
+          TEST_TIMEOUT: 35m
+          LABEL_FILTER: vmcp
+        run: set -o pipefail; PATH="$HOME/go/bin:$PATH" ./test/e2e/run_tests.sh 2>&1 | tee test.log | tail -200
+      - if: failure()
+        run: grep -aE '\[FAIL\]|\[FAILED\]' test.log | sort -u | head -20 | sed 's/^/::error::/'
+
+  conformance:
+    if: inputs.full
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: {node-version: '26'}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: binaries, path: bin/}
+      - name: MCP conformance suite on vMCP
+        env:
+          THV_BINARY: ${{ github.workspace }}/bin/thv
+          CONFORMANCE_TARGET: vmcp
+        run: chmod +x bin/*; ./test/conformance/run-conformance.sh
+
+  clients:
+    if: inputs.full
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: {node-version: '26'}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: binaries, path: bin/}
+      - name: Real backends, real thv vmcp serve, real client SDKs
+        run: chmod +x bin/*; THV="$PWD/bin/thv" ./verify/clients/run.sh
