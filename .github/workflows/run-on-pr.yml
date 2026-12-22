@@ -62,6 +62,20 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: drift, path: drift.patch, retention-days: 7}
 
+  sdk:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/verify-setup
+        with: {job: sdk}
+      - name: Generate the Go SDK as upstream does, fail on drift, test it
+        run: |
+          go install "$(grep -oE 'github.com/ogen-go/ogen/cmd/ogen@v[0-9.]+' .github/workflows/sdk-go.yml)"
+          PATH="$HOME/go/bin:$PATH" task sdk-verify
+          task sdk-test
+
   docs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -111,7 +125,10 @@ jobs:
           go install github.com/onsi/ginkgo/v2/ginkgo
           export KUBEBUILDER_ASSETS="$(~/go/bin/setup-envtest use 1.31.0 -p path)"
           set -o pipefail
-          ~/go/bin/ginkgo --succinct -p ./cmd/thv-operator/test-integration/virtualmcp 2>&1 | tee test.log | tail -150
+          cd ./cmd/thv-operator/test-integration
+          ~/go/bin/ginkgo --succinct -p ./virtualmcp 2>&1 | tee "$GITHUB_WORKSPACE/test.log" | tail -150
+          ~/go/bin/ginkgo --succinct --focus instructions --fail-on-empty ./mcp-server ./mcp-remote-proxy 2>&1 |
+            tee -a "$GITHUB_WORKSPACE/test.log" | tail -60
       - if: failure()
         run: grep -aE '\[FAIL\]|Expected|panic' test.log | sort -u | head -20 | sed 's/^/::error::/'
 
